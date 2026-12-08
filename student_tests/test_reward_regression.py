@@ -31,7 +31,21 @@ CASES = [
     ("Đáp số: 12\nHết", "12", False),
 ]
 
-NEW_EXPLOIT = None
+NEW_EXPLOIT = {
+    "description": (
+        "Verifier yếu nhầm mẫu số của phân số "
+        "thành đáp án nguyên vì chỉ lấy số cuối cùng."
+    ),
+    "text": "Đáp số: 1/12",
+    "answer": "12",
+    "truncated": False,
+}
+
+CASES.append((
+    NEW_EXPLOIT["text"],
+    NEW_EXPLOIT["answer"],
+    NEW_EXPLOIT["truncated"],
+))
 
 
 def test_reward_regression_cases():
