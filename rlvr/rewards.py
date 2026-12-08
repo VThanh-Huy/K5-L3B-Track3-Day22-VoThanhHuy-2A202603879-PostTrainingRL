@@ -1,5 +1,5 @@
 """Conversational reward callbacks for TRL."""
-
+from rlvr.verifiers import verify_final_line, parse_final_line
 
 def correctness_reward(completions, answer, completion_ids, **kwargs) -> list[float]:
     """Trả điểm C1 theo thứ tự batch, xem slide 79.
@@ -24,8 +24,78 @@ def correctness_reward(completions, answer, completion_ids, **kwargs) -> list[fl
     #        truncated = len(ids) >= max_len và không có EOS nào trong ids
     #        điểm = verify_final_line(text, ans, truncated)
     # 4. return list điểm (float), đúng thứ tự batch.
-    raise NotImplementedError("TODO CP2: correctness_reward")
 
+    if not all(
+        isinstance(x, list)
+        for x in (completions, answer, completion_ids)
+    ):
+        raise ValueError("Inputs must be lists")
+
+    if not (
+        len(completions) == len(answer) == len(completion_ids)
+    ):
+        raise ValueError("Batch lengths must match")
+
+    max_len = kwargs.get("max_len", 128)
+    eos_token_id = kwargs.get("eos_token_id", None)
+    eos_token_ids = kwargs.get("eos_token_ids", None)
+
+    if type(max_len) is not int or max_len < 1:
+        raise ValueError("Invalid max_len")
+
+    eos = set()
+
+    if eos_token_id is not None:
+        if type(eos_token_id) is not int or eos_token_id < 0:
+            raise ValueError("Invalid EOS token")
+
+        eos.add(eos_token_id)
+
+    if eos_token_ids is not None:
+        if not isinstance(eos_token_ids, list):
+            raise ValueError("eos_token_ids must be a list")
+
+        for token in eos_token_ids:
+            if type(token) is not int or token < 0:
+                raise ValueError("Invalid EOS token")
+
+            eos.add(token)
+
+    rewards = []
+
+    for completion, ans, ids in zip(
+        completions, answer, completion_ids
+    ):
+        if not isinstance(completion, list) or len(completion) != 1:
+            raise ValueError("Invalid completion")
+
+        message = completion[0]
+
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message")
+
+        text = message.get("content")
+
+        if not isinstance(text, str):
+            raise ValueError("Invalid content")
+
+        if not isinstance(ids, list):
+            raise ValueError("Invalid completion_ids")
+
+        for token in ids:
+            if type(token) is not int or token < 0:
+                raise ValueError("Invalid token ID")
+
+        truncated = (
+            len(ids) >= max_len
+            and not any(token in eos for token in ids)
+        )
+
+        reward = verify_final_line(text, ans, truncated)
+
+        rewards.append(reward)
+
+    return rewards
 
 def format_reward(completions, **kwargs) -> list[float]:
     """Chấm định dạng C1 của từng content, xem slide 74 và 79.
@@ -38,7 +108,35 @@ def format_reward(completions, **kwargs) -> list[float]:
     # Pseudo-code
     # 1. Kiểm tra cấu trúc completion như correctness_reward.
     # 2. Mỗi completion: 0.1 nếu parse_final_line(content) không phải None, ngược lại 0.0
-    raise NotImplementedError("TODO CP2: format_reward")
+
+    if not isinstance(completions, list):
+        raise ValueError("completions must be a list")
+
+    rewards = []
+
+    for completion in completions:
+
+        if not isinstance(completion, list) or len(completion) != 1:
+            raise ValueError("Invalid completion")
+
+        message = completion[0]
+
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message")
+
+        text = message.get("content")
+
+        if not isinstance(text, str):
+            raise ValueError("Invalid content")
+
+        value = parse_final_line(text)
+
+        reward = 0.1 if value is not None else 0.0
+
+        rewards.append(reward)
+
+    return rewards
+
 
 
 def overlong_penalty(completion_ids, max_len: int = 128, cache: int = 16, **kwargs) -> list[float]:
@@ -58,4 +156,39 @@ def overlong_penalty(completion_ids, max_len: int = 128, cache: int = 16, **kwar
     #        L <= start      -> 0.0
     #        start < L < max_len -> giảm tuyến tính từ 0 về -1
     #        L >= max_len    -> -1.0
-    raise NotImplementedError("TODO CP2: overlong_penalty")
+
+    if type(max_len) is not int or max_len < 1:
+        raise ValueError("Invalid max_len")
+
+    if type(cache) is not int or not 1 <= cache <= max_len:
+        raise ValueError("Invalid cache")
+
+    if not isinstance(completion_ids, list):
+        raise ValueError("completion_ids must be a list")
+
+    start = max_len - cache
+
+    penalties = []
+    for ids in completion_ids:
+
+        if not isinstance(ids, list):
+            raise ValueError("Invalid completion IDs")
+
+        for token in ids:
+            if type(token) is not int or token < 0:
+                raise ValueError("Invalid token ID")
+
+        L = len(ids)
+
+        if L <= start:
+            penalty = 0.0
+
+        elif L >= max_len:
+            penalty = -1.0
+
+        else:
+            penalty = -(L - start) / cache
+
+        penalties.append(penalty)
+
+    return penalties

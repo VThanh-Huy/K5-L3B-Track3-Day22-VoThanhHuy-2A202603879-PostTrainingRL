@@ -1,5 +1,6 @@
 """Scalar exercises for grouped policy objectives."""
-
+import math
+import statistics
 
 def group_advantages(rewards: list[float], G: int, scale: str = "group",
                      eps: float = 1e-4) -> tuple[list[float], float]:
@@ -26,8 +27,84 @@ def group_advantages(rewards: list[float], G: int, scale: str = "group",
     #        mẫu số: group -> std_g + eps, batch -> batch_std + eps, none -> 1
     #        advantage_i = (r_i - mean_g) / mẫu số   (mẫu số = 0 -> 0)
     # 4. return (advantages, số nhóm zero-std / số nhóm)
-    raise NotImplementedError("TODO CP2: group_advantages")
+    if not isinstance(rewards, list):
+        raise ValueError("rewards must be a list")
 
+    if type(G) is not int or G < 1:
+        raise ValueError("G must be a positive integer")
+
+    if scale not in ("group", "batch", "none"):
+        raise ValueError("Invalid scale")
+
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or eps < 0
+        or not math.isfinite(eps)
+    ):
+        raise ValueError("Invalid eps")
+
+    if len(rewards) % G != 0:
+        raise ValueError("Number of rewards must be divisible by G")
+
+    for reward in rewards:
+        if (
+            isinstance(reward, bool)
+            or not isinstance(reward, (int, float))
+            or not math.isfinite(reward)
+        ):
+            raise ValueError("Invalid reward")
+
+    if not rewards:
+        return [], 0.0
+
+    def sample_std(values):
+        if len(values) <= 1:
+            return 0.0
+
+        return statistics.stdev(values)
+
+    batch_std = (
+        sample_std(rewards) if scale == "batch" else 0.0
+    )
+
+    advantages = []
+    zero_count = 0
+    num_groups = len(rewards) // G
+
+    for i in range(0, len(rewards), G):
+
+        group = rewards[i:i + G]
+
+        mean_g = sum(group) / G
+        std_g = sample_std(group)
+
+        if scale == "group":
+            std = std_g
+            denominator = std_g + eps
+
+        elif scale == "batch":
+            std = batch_std
+            denominator = batch_std + eps
+
+        else:
+            std = std_g
+            denominator = 1.0
+
+        if std <= 1e-8:
+            zero_count += 1
+
+        for reward in group:
+            if denominator == 0:
+                advantage = 0.0
+            else:
+                advantage = (reward - mean_g) / denominator
+
+            advantages.append(float(advantage))
+
+    zero_std_ratio = zero_count / num_groups
+
+    return advantages, zero_std_ratio
 
 def clipped_token_loss(ratio: float, adv: float, eps_low: float = 0.2,
                        eps_high: float | None = None) -> float:
@@ -43,8 +120,30 @@ def clipped_token_loss(ratio: float, adv: float, eps_low: float = 0.2,
     # 1. Kiểm tra miền -> ValueError. eps_high None -> dùng eps_low.
     # 2. clipped = clamp(ratio, 1 - eps_low, 1 + eps_high)
     # 3. return -min(ratio * adv, clipped * adv)
-    raise NotImplementedError("TODO CP2: clipped_token_loss")
+    if eps_high is None:
+        eps_high = eps_low
 
+    for value in (ratio, adv, eps_low, eps_high):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError("Invalid numeric value")
+
+    if ratio < 0:
+        raise ValueError("ratio must be non-negative")
+
+    if eps_low < 0 or eps_high < 0:
+        raise ValueError("Epsilon must be non-negative")
+
+    lower = 1.0 - eps_low
+    upper = 1.0 + eps_high
+    clipped_ratio = max(lower, min(ratio, upper))
+    unclipped_loss = ratio * adv
+    clipped_loss = clipped_ratio * adv
+
+    return float(-min(unclipped_loss, clipped_loss))
 
 def aggregate_loss(per_token: list[list[float]], mask: list[list[int]], loss_type: str) -> float:
     """Trả loss gộp trên một batch, xem slide 56 và 63.
@@ -63,4 +162,83 @@ def aggregate_loss(per_token: list[list[float]], mask: list[list[int]], loss_typ
     # 2. kept_i = các token loss của completion i có mask = 1
     # 3. grpo: trung bình mỗi completion (rỗng -> 0), rồi trung bình các completion
     #    dapo: tổng mọi token giữ lại / tổng số token giữ lại (0 token -> 0.0)
-    raise NotImplementedError("TODO CP2: aggregate_loss")
+
+    # 1. Kiểm tra loại loss
+    if loss_type not in ("grpo", "dapo"):
+        raise ValueError("Invalid loss_type")
+
+    # 2. Kiểm tra kiểu dữ liệu batch
+    if not isinstance(per_token, list):
+        raise ValueError("per_token must be a list")
+
+    if not isinstance(mask, list):
+        raise ValueError("mask must be a list")
+
+    # 3. Kiểm tra kích thước batch
+    if len(per_token) != len(mask):
+        raise ValueError("Batch lengths must match")
+
+    kept = []
+
+    # 4. Duyệt từng completion
+    for losses, masks in zip(per_token, mask):
+
+        if not isinstance(losses, list):
+            raise ValueError("Invalid loss row")
+
+        if not isinstance(masks, list):
+            raise ValueError("Invalid mask row")
+
+        if len(losses) != len(masks):
+            raise ValueError("Row lengths must match")
+
+        selected = []
+
+        # 5. Kiểm tra từng token và mask
+        for loss, m in zip(losses, masks):
+
+            if (
+                isinstance(loss, bool)
+                or not isinstance(loss, (int, float))
+                or not math.isfinite(loss)
+            ):
+                raise ValueError("Invalid token loss")
+
+            if type(m) is not int or m not in (0, 1):
+                raise ValueError("Mask must be integer 0 or 1")
+
+            # Chỉ giữ token có mask bằng 1
+            if m == 1:
+                selected.append(loss)
+
+        kept.append(selected)
+
+    # 6. Tính GRPO loss
+    if loss_type == "grpo":
+
+        completion_means = []
+
+        for row in kept:
+            if row:
+                mean_loss = sum(row) / len(row)
+            else:
+                mean_loss = 0.0
+
+            completion_means.append(mean_loss)
+
+        if not completion_means:
+            return 0.0
+
+        return float(
+            sum(completion_means) / len(completion_means)
+        )
+
+    # 7. Tính DAPO loss
+    total_loss = sum(sum(row) for row in kept)
+    total_tokens = sum(len(row) for row in kept)
+
+    if total_tokens == 0:
+        return 0.0
+
+    return float(total_loss / total_tokens)
+
