@@ -1,5 +1,9 @@
 """Split tasks and calibrate offline group sampling."""
-
+import ast
+import math
+import json
+import re
+from rlvr.prompting import prompt_hash
 
 def expr_fingerprint(expr: str) -> str:
     """Trả biểu thức chuẩn hóa dưới dạng chuỗi, xem slide 88.
@@ -23,7 +27,34 @@ def expr_fingerprint(expr: str) -> str:
     #                   nếu op là + hoặc *: sắp (left, right) theo thứ tự từ điển
     #                   trả "(" + left + op + right + ")"
     # 4. return canonical(gốc)
-    raise NotImplementedError("TODO CP1: expr_fingerprint")
+    
+    if not isinstance(expr, str):
+        raise TypeError("expr phải là str")
+    if not re.fullmatch(r"[0-9+\-*() \t]*", expr):
+        raise ValueError(f"Ký tự ngoài miền: {expr!r}")
+    normalized = re.sub(r"[0-9]+", lambda m: str(int(m.group())), expr.strip())
+    try:
+        tree = ast.parse(normalized, mode="eval").body
+    except SyntaxError as exc:
+        raise ValueError(f"Sai cú pháp: {expr!r}") from exc
+
+    def canonical(n: ast.AST) -> str:
+        if isinstance(n, ast.Constant) and type(n.value) is int:
+            return str(n.value)
+        if (isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub)
+                and isinstance(n.operand, ast.Constant) and type(n.operand.value) is int
+                and n.operand.col_offset == n.col_offset + 1):
+            return str(-n.operand.value)
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+            left, right = canonical(n.left), canonical(n.right)
+            if isinstance(n.op, ast.Sub):
+                return f"({left}-{right})"
+            op = "+" if isinstance(n.op, ast.Add) else "*"
+            left, right = sorted([left, right])
+            return f"({left}{op}{right})"
+        raise ValueError(f"Cấu trúc không hỗ trợ: {expr!r}")
+
+    return canonical(tree)
 
 
 def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[str, list[dict]]:
@@ -49,8 +80,46 @@ def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[st
     # 4. split = "heldout" nếu family thuộc heldout_families, ngược lại dùng split
     #    gốc (phải là train_pool hoặc dev).
     # 5. return {"train_pool": [...], "dev": [...], "heldout": [...]}
-    raise NotImplementedError("TODO CP1: build_splits")
+    priority = {"heldout": 0, "dev": 1, "train_pool": 2}
+    heldout = set(heldout_families)
+    required = ("id", "family", "expr", "prompt", "split")
 
+    candidates = []
+    for row in rows:
+        if not isinstance(row, dict) or not all(k in row for k in required):
+            raise ValueError("Dòng thiếu trường hoặc không phải dict")
+        for key in ("id", "family"):
+            if not isinstance(row[key], str) or not row[key]:
+                raise ValueError(f"Trường {key} phải là str khác rỗng")
+        if not isinstance(row["expr"], str):
+            raise ValueError("expr phải là str")
+        if not isinstance(row["prompt"], list):
+            raise ValueError("prompt phải là list")
+        if row["split"] not in priority:
+            raise ValueError(f"Split không hợp lệ: {row['split']!r}")
+        if row["family"] in heldout:
+            effective = "heldout"
+        elif row["split"] == "heldout":
+            raise ValueError(f"Họ {row['family']!r} không thuộc held-out nhưng có split heldout")
+        else:
+            effective = row["split"]
+        canonical = json.dumps(row, ensure_ascii=False, sort_keys=True)
+        candidates.append((row["id"], priority[effective], canonical, effective, row))
+
+    candidates.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    result = {"train_pool": [], "dev": [], "heldout": []}
+    seen_ids, seen_prompts, seen_exprs = set(), set(), set()
+    for rid, _, _, effective, row in candidates:
+        ph = prompt_hash(row["prompt"])
+        fp = expr_fingerprint(row["expr"])
+        if rid in seen_ids or ph in seen_prompts or fp in seen_exprs:
+            continue
+        seen_ids.add(rid)
+        seen_prompts.add(ph)
+        seen_exprs.add(fp)
+        result[effective].append(dict(row))
+    return result
 
 def zero_std_prob(p: float, G: int) -> float:
     """Trả xác suất cả nhóm là zero-std (mọi completion cùng reward), xem slide 57 và 62.
@@ -63,7 +132,16 @@ def zero_std_prob(p: float, G: int) -> float:
     # Pseudo-code
     # 1. Kiểm tra miền của p và G -> ValueError.
     # 2. return P(cả G mẫu đúng) + P(cả G mẫu sai)
-    raise NotImplementedError("TODO CP1: zero_std_prob")
+    if isinstance(p, bool) or not isinstance(p, (int, float)):
+        raise ValueError("p must be a number")
+
+    if not 0 <= p <= 1 or not math.isfinite(p):
+        raise ValueError("p must be finite and in [0, 1]")
+
+    if type(G) is not int or G < 1:
+        raise ValueError("G must be a positive integer")
+
+    return float(p ** G + (1 - p) ** G)
 
 
 def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: int = 7,
@@ -89,7 +167,85 @@ def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: in
     # 3. Nếu per_family=False: lấy n id đầu của eligible.
     # 4. Ngược lại: gom eligible theo family; mỗi vòng duyệt family theo tên,
     #    lấy id kế tiếp của family đó (bỏ family đã hết), đến khi đủ n.
-    raise NotImplementedError("TODO CP1: select_training_ids")
+    if type(n) is not int or n < 0:
+        raise ValueError("n must be a non-negative integer")
+
+    if type(lo) is not int or type(hi) is not int:
+        raise ValueError("lo and hi must be integers")
+
+    if not 0 <= lo <= hi <= 8:
+        raise ValueError("Expected 0 <= lo <= hi <= 8")
+
+    if type(per_family) is not bool:
+        raise ValueError("per_family must be a boolean")
+
+    if not isinstance(passrates, list):
+        raise ValueError("passrates must be a list")
+
+    seen_ids = set()
+
+    for row in passrates:
+        if not isinstance(row, dict):
+            raise ValueError("Each row must be a dictionary")
+
+        rid = row.get("id")
+        family = row.get("family")
+        c = row.get("c")
+
+        if not isinstance(rid, str) or not rid:
+            raise ValueError("Invalid id")
+
+        if not isinstance(family, str) or not family:
+            raise ValueError("Invalid family")
+
+        if type(c) is not int or not 0 <= c <= 8:
+            raise ValueError("c must be an integer in [0, 8]")
+
+        if "n" in row:
+            if type(row["n"]) is not int or row["n"] != 8:
+                raise ValueError("Row n must equal 8")
+
+        if rid in seen_ids:
+            raise ValueError("Duplicate id")
+
+        seen_ids.add(rid)
+
+    eligible = [
+        row for row in passrates
+        if lo <= row["c"] <= hi
+    ]
+
+    eligible.sort(
+        key=lambda row: (abs(row["c"] - 4), row["id"])
+    )
+
+    if len(eligible) < n:
+        raise ValueError("Not enough eligible rows")
+
+    if n == 0:
+        return []
+
+    if not per_family:
+        return [row["id"] for row in eligible[:n]]
+
+    groups = {}
+
+    for row in eligible:
+        family = row["family"]
+        groups.setdefault(family, []).append(row["id"])
+
+    selected = []
+    families = sorted(groups)
+
+    while len(selected) < n:
+        for family in families:
+            if groups[family]:
+                selected.append(groups[family].pop(0))
+
+                if len(selected) == n:
+                    return selected
+
+    return selected
 
 
 def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float:
@@ -105,4 +261,65 @@ def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float
     # 1. Tạo dict id -> c, kiểm id thiếu hoặc lặp -> ValueError.
     # 2. Với mỗi id trong ids: p = c / 8, tính zero_std_prob(p, G).
     # 3. return trung bình (ids rỗng -> 0.0)
-    raise NotImplementedError("TODO CP1: predict_zero_std")
+    if type(G) is not int or G < 1:
+        raise ValueError("G must be a positive integer")
+
+    if not isinstance(passrates, list):
+        raise ValueError("passrates must be a list")
+
+    if not isinstance(ids, list):
+        raise ValueError("ids must be a list")
+
+    mapping = {}
+
+    for row in passrates:
+        if not isinstance(row, dict):
+            raise ValueError("Each row must be a dictionary")
+
+        rid = row.get("id")
+        family = row.get("family")
+        c = row.get("c")
+
+        if not isinstance(rid, str) or not rid:
+            raise ValueError("Invalid id")
+
+        if not isinstance(family, str) or not family:
+            raise ValueError("Invalid family")
+
+        if type(c) is not int or not 0 <= c <= 8:
+            raise ValueError("c must be an integer in [0, 8]")
+
+        if "n" in row:
+            if type(row["n"]) is not int or row["n"] != 8:
+                raise ValueError("Row n must equal 8")
+
+        if rid in mapping:
+            raise ValueError("Duplicate id in passrates")
+
+        mapping[rid] = c
+
+    seen_ids = set()
+    probabilities = []
+
+    for rid in ids:
+        if not isinstance(rid, str) or not rid:
+            raise ValueError("Invalid requested id")
+
+        if rid in seen_ids:
+            raise ValueError("Duplicate requested id")
+
+        if rid not in mapping:
+            raise ValueError(f"Unknown id: {rid}")
+
+        seen_ids.add(rid)
+
+        p = mapping[rid] / 8
+        probability = zero_std_prob(p, G)
+
+        probabilities.append(probability)
+
+    if not probabilities:
+        return 0.0
+
+    # 6. Trả về xác suất trung bình
+    return sum(probabilities) / len(probabilities)
